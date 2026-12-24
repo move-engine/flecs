@@ -1467,6 +1467,321 @@ static void flecs_table_move_bitset_columns(
     }
 }
 
+enum { FlecsDenseMaxIds = 8 };
+
+flecs_dense_reserve_result_t flecs_dense_reserve_capacity(
+    int64_t count,
+    int64_t additional,
+    int32_t current,
+    ecs_size_t largest_stride,
+    int32_t *capacity_out)
+{
+    if (count < 0 || additional < 0 || current < count ||
+        largest_stride <= 0 || !capacity_out)
+    {
+        return EcsDenseReserveInvalid;
+    }
+
+    uintmax_t byte_limit = INT32_MAX;
+    if ((uintmax_t)PTRDIFF_MAX < byte_limit) {
+        byte_limit = (uintmax_t)PTRDIFF_MAX;
+    }
+    if ((uintmax_t)SIZE_MAX < byte_limit) {
+        byte_limit = (uintmax_t)SIZE_MAX;
+    }
+    uintmax_t stride = (uintmax_t)largest_stride;
+    if (stride < sizeof(ecs_entity_t)) {
+        stride = sizeof(ecs_entity_t);
+    }
+    int64_t limit = (int64_t)(byte_limit / stride);
+    if (limit > (int64_t)ECS_ROW_MASK + 1) {
+        limit = (int64_t)ECS_ROW_MASK + 1;
+    }
+    if (current > limit || additional > limit || count > limit - additional) {
+        return EcsDenseReserveRange;
+    }
+
+    int64_t required = count + additional;
+    if (required <= current) {
+        *capacity_out = current;
+        return EcsDenseReserveOk;
+    }
+
+    int64_t rounded = 2;
+    while (rounded < required) {
+        rounded *= 2;
+    }
+    if (rounded > limit) {
+        return EcsDenseReserveRange;
+    }
+    *capacity_out = (int32_t)rounded;
+    return EcsDenseReserveOk;
+}
+
+static bool flecs_dense_world_idle(const ecs_world_t *world)
+{
+    if ((world->flags & (EcsWorldInit | EcsWorldFini | EcsWorldFiniRoots |
+            EcsWorldQuit | EcsWorldReadonly | EcsWorldMultiThreaded |
+            EcsWorldFrameInProgress)) ||
+        world->stage_count != 1)
+    {
+        return false;
+    }
+    const ecs_stage_t *stage = world->stages[0];
+    return stage->cmd == &stage->cmd_root && !stage->cmd_root.queue.count &&
+        !stage->ensure_add;
+}
+
+static bool flecs_dense_heap_enabled(void)
+{
+    return ecs_os_api.malloc_ && ecs_os_api.calloc_ && ecs_os_api.realloc_ &&
+        ecs_os_api.free_ && ecs_os_api.aligned_malloc_ &&
+        ecs_os_api.aligned_realloc_;
+}
+
+static bool flecs_dense_supported_table(const ecs_table_t *table)
+{
+    const ecs_flags32_t unsupported =
+        EcsTableHasBuiltins | EcsTableIsPrefab | EcsTableHasIsA |
+        EcsTableHasDerived | EcsTableHasChildOf | EcsTableHasParent |
+        EcsTableHasPairs | EcsTableHasModule | EcsTableIsDisabled |
+        EcsTableHasToggle | EcsTableHasSparse |
+        EcsTableHasTraversable | EcsTableHasOrderedChildren |
+        EcsTableHasUpNotify | EcsTableMarkedForDelete |
+        EcsTableHasOnAdd | EcsTableHasOnRemove | EcsTableHasOnSet |
+        EcsTableHasOnTableCreate | EcsTableHasOnTableDelete;
+    if (table->flags & unsupported || !table->_ || table->_->bs_count ||
+        table->_->traversable_count || table->data.overrides ||
+        table->type.count <= 0 || table->type.count > FlecsDenseMaxIds ||
+        !table->type.array || !table->_->records ||
+        table->_->record_count < table->type.count ||
+        table->column_count < 0 || table->column_count > table->type.count)
+    {
+        return false;
+    }
+    for (int32_t i = 0; i < table->type.count; i ++) {
+        ecs_id_t id = table->type.array[i];
+        const ecs_component_record_t *cr = table->_->records[i].hdr.cr;
+        if (id <= EcsLastInternalComponentId || (id & ECS_ID_FLAGS_MASK) ||
+            !cr || (cr->flags & (EcsIdSparse | EcsIdDontFragment | EcsIdWith |
+                EcsIdCanToggle | EcsIdHasBases | EcsIdHasDerived)))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static flecs_dense_reserve_result_t flecs_dense_check_storage(
+    const ecs_table_t *table,
+    ecs_move_t allowed_transfer,
+    ecs_size_t *largest_stride_out)
+{
+    int32_t current = table->data.size;
+    const ecs_column_t *columns = table->data.columns;
+    ecs_size_t largest_stride = ECS_SIZEOF(ecs_entity_t);
+    if (table->data.count < 0 || current < table->data.count ||
+        (table->data.entities != NULL) != (current != 0) ||
+        (uintptr_t)table->data.entities % ECS_ALIGNOF(ecs_entity_t) ||
+        (table->column_count && !columns))
+    {
+        return EcsDenseReserveInvalid;
+    }
+    for (int32_t i = 0; i < table->column_count; i ++) {
+        const ecs_type_info_t *ti = columns[i].ti;
+        if (!ti) {
+            return EcsDenseReserveInvalid;
+        }
+        ecs_size_t alignment = ti->alignment;
+        const ecs_type_hooks_t *hooks = &ti->hooks;
+        if (ti->size <= 0 || alignment <= 0 || alignment > 32 ||
+            (alignment & (alignment - 1)) || ti->size % alignment)
+        {
+            return EcsDenseReserveUnsupported;
+        }
+        if ((columns[i].data != NULL) != (current != 0) ||
+            (uintptr_t)columns[i].data % (uintptr_t)alignment)
+        {
+            return EcsDenseReserveInvalid;
+        }
+        if (hooks->on_add || hooks->on_remove || hooks->on_set ||
+            hooks->on_replace || hooks->on_validate ||
+            (hooks->flags & ECS_TYPE_HOOKS_ILLEGAL &
+                ~(ECS_TYPE_HOOK_CMP_ILLEGAL | ECS_TYPE_HOOK_EQUALS_ILLEGAL)) ||
+            (hooks->ctor_move_dtor
+                ? hooks->ctor_move_dtor != allowed_transfer
+                : hooks->ctor || hooks->dtor || hooks->copy || hooks->move ||
+                  hooks->copy_ctor || hooks->move_ctor || hooks->move_dtor))
+        {
+            return EcsDenseReserveUnsupported;
+        }
+        if (ti->size > largest_stride) {
+            largest_stride = ti->size;
+        }
+    }
+    *largest_stride_out = largest_stride;
+    return EcsDenseReserveOk;
+}
+
+typedef struct flecs_dense_buffers_t {
+    ecs_entity_t *entities;
+    void *columns[FlecsDenseMaxIds];
+} flecs_dense_buffers_t;
+
+/* Growth only. Capacity and layout have been checked, so the byte products
+ * fit and each allocation can be released with the family free. */
+static flecs_dense_reserve_result_t flecs_dense_prepare(
+    const ecs_table_t *table,
+    int32_t capacity,
+    flecs_dense_buffers_t *buffers)
+{
+    buffers->entities = ecs_os_malloc_n(ecs_entity_t, capacity);
+    if (!buffers->entities) {
+        return EcsDenseReserveNoMemory;
+    }
+
+    flecs_dense_reserve_result_t result = EcsDenseReserveBadHeap;
+    int32_t acquired = 0;
+    if ((uintptr_t)buffers->entities % ECS_ALIGNOF(ecs_entity_t)) {
+        goto refuse;
+    }
+    for (int32_t i = 0; i < table->column_count; i ++) {
+        const ecs_type_info_t *ti = table->data.columns[i].ti;
+        ecs_size_t bytes = ti->size * capacity;
+        void *data = ti->alignment > 16
+            ? ecs_os_api.aligned_malloc_(bytes, ti->alignment)
+            : ecs_os_malloc(bytes);
+        if (!data) {
+            result = EcsDenseReserveNoMemory;
+            goto refuse;
+        }
+        buffers->columns[acquired ++] = data;
+        if ((uintptr_t)data % (uintptr_t)ti->alignment) {
+            goto refuse;
+        }
+    }
+    return EcsDenseReserveOk;
+
+refuse:
+    while (acquired) {
+        ecs_os_free(buffers->columns[-- acquired]);
+    }
+    ecs_os_free(buffers->entities);
+    return result;
+}
+
+static void flecs_dense_copy_live(
+    const ecs_table_t *table,
+    const flecs_dense_buffers_t *buffers,
+    ecs_move_t allowed_transfer)
+{
+    int32_t count = table->data.count;
+    if (!count) {
+        return;
+    }
+    ecs_os_memcpy_n(buffers->entities, table->data.entities, ecs_entity_t, count);
+    for (int32_t i = 0; i < table->column_count; i ++) {
+        const ecs_column_t *column = &table->data.columns[i];
+        const ecs_type_info_t *ti = column->ti;
+        if (allowed_transfer && ti->hooks.ctor_move_dtor) {
+            flecs_type_info_ctor_move_dtor(
+                buffers->columns[i], column->data, count, ti);
+        } else {
+            ecs_os_memcpy(buffers->columns[i], column->data, ti->size * count);
+        }
+    }
+}
+
+/* Exchange buffers under exclusion. The caller retires the detached buffers
+ * after its last use of their contents. */
+static void flecs_dense_install(
+    ecs_table_t *table,
+    int32_t capacity,
+    flecs_dense_buffers_t *buffers)
+{
+    ecs_entity_t *old_entities = table->data.entities;
+    table->data.entities = buffers->entities;
+    buffers->entities = old_entities;
+    for (int32_t i = 0; i < table->column_count; i ++) {
+        ecs_column_t *column = &table->data.columns[i];
+        void *old = column->data;
+        column->data = buffers->columns[i];
+        buffers->columns[i] = old;
+    }
+    table->data.size = capacity;
+}
+
+static void flecs_dense_retire(
+    const flecs_dense_buffers_t *buffers,
+    int32_t column_count)
+{
+    ecs_os_free(buffers->entities);
+    for (int32_t i = 0; i < column_count; i ++) {
+        ecs_os_free(buffers->columns[i]);
+    }
+}
+
+flecs_dense_reserve_result_t flecs_dense_try_reserve(
+    ecs_world_t *world,
+    ecs_table_t *table,
+    int64_t min_capacity,
+    ecs_move_t allowed_transfer)
+{
+    if (!world || !table || min_capacity < 0 ||
+        !flecs_poly_is(world, ecs_world_t))
+    {
+        return EcsDenseReserveInvalid;
+    }
+    if (!flecs_dense_world_idle(world)) {
+        return EcsDenseReserveUnsupported;
+    }
+    if (!table->id ||
+        flecs_sparse_get_t(&world->store.tables, ecs_table_t, table->id) != table)
+    {
+        return EcsDenseReserveInvalid;
+    }
+    if (!flecs_dense_supported_table(table) || table->_->lock ||
+        !flecs_dense_heap_enabled())
+    {
+        return EcsDenseReserveUnsupported;
+    }
+
+    ecs_size_t largest_stride;
+    flecs_dense_reserve_result_t result = flecs_dense_check_storage(
+        table, allowed_transfer, &largest_stride);
+    if (result != EcsDenseReserveOk) {
+        return result;
+    }
+
+    int32_t count = table->data.count;
+    int32_t capacity;
+    int64_t additional = min_capacity > count ? min_capacity - count : 0;
+    result = flecs_dense_reserve_capacity(
+        count, additional, table->data.size, largest_stride, &capacity);
+    if (result != EcsDenseReserveOk || capacity == table->data.size) {
+        return result;
+    }
+    if ((table->dirty_state && table->dirty_state[0] == INT32_MAX) ||
+        table->version == UINT32_MAX ||
+        flecs_get_table_version_fast(world, table->id) == UINT32_MAX)
+    {
+        return EcsDenseReserveRange;
+    }
+
+    flecs_dense_buffers_t buffers;
+    result = flecs_dense_prepare(table, capacity, &buffers);
+    if (result != EcsDenseReserveOk) {
+        return result;
+    }
+
+    /* From here, the admitted branch cannot fail or run world callbacks. */
+    flecs_dense_copy_live(table, &buffers, allowed_transfer);
+    flecs_dense_install(table, capacity, &buffers);
+    flecs_table_mark_table_dirty(world, table, 0);
+    flecs_dense_retire(&buffers, table->column_count);
+    return EcsDenseReserveOk;
+}
+
 static void flecs_table_resize_column(
     ecs_column_t *column,
     int32_t count,
@@ -1628,6 +1943,324 @@ static void flecs_table_fast_delete(
     }
 }
 
+static flecs_dense_reserve_result_t flecs_dense_add_table(
+    const ecs_world_t *world,
+    const ecs_table_t *table,
+    ecs_size_t *largest_stride)
+{
+    if (!table->id ||
+        flecs_sparse_get_t(&world->store.tables, ecs_table_t, table->id) != table)
+    {
+        return EcsDenseReserveInvalid;
+    }
+    if (!flecs_dense_supported_table(table) || table->_->lock ||
+        table->_->inherited_start != table->_->record_count ||
+        (table->flags & (EcsTableHasName | EcsTableNotQueryable |
+            EcsTableHasLifecycle | EcsTableHasMove)))
+    {
+        return EcsDenseReserveUnsupported;
+    }
+
+    if (!table->component_map) {
+        return EcsDenseReserveInvalid;
+    }
+    flecs_dense_reserve_result_t result =
+        flecs_dense_check_storage(table, NULL, largest_stride);
+    if (result != EcsDenseReserveOk) {
+        return result;
+    }
+
+    const ecs_flags32_t special_ids =
+        EcsIdEventMask | EcsIdMatchDontFragment | EcsIdPrefabChildren |
+        EcsIdMarkedForDelete | EcsIdSingleton | EcsIdInheritable |
+        EcsIdOnInstantiateInherit | EcsIdTraversable;
+    const ecs_type_t *type = &table->type;
+    int32_t next_column = 0;
+    for (int32_t i = 0; i < type->count; i ++) {
+        ecs_id_t id = type->array[i];
+        const ecs_table_record_t *tr = &table->_->records[i];
+        const ecs_component_record_t *cr = tr->hdr.cr;
+        if (cr->flags & special_ids || cr->pair || cr->sparse) {
+            return EcsDenseReserveUnsupported;
+        }
+        if (tr->hdr.table != table || tr->index != i || tr->count != 1 ||
+            cr->id != id || (i && type->array[i - 1] >= id))
+        {
+            return EcsDenseReserveInvalid;
+        }
+        int32_t column = cr->type_info ? next_column ++ : -1;
+        if (tr->column != column ||
+            (id < FLECS_HI_COMPONENT_ID && table->component_map[id] !=
+                (column >= 0 ? column + 1 : -(i + 1))) ||
+            (table->column_count && (!table->column_map ||
+                table->column_map[i] != column)))
+        {
+            return EcsDenseReserveInvalid;
+        }
+        if (column >= 0 &&
+            (column >= table->column_count ||
+                table->column_map[type->count + column] != i ||
+                table->data.columns[column].ti != cr->type_info))
+        {
+            return EcsDenseReserveInvalid;
+        }
+    }
+    return next_column == table->column_count
+        ? EcsDenseReserveOk : EcsDenseReserveInvalid;
+}
+
+static bool flecs_dense_add_observed(
+    const ecs_world_t *world,
+    const ecs_type_t *type)
+{
+    const ecs_entity_t events[] = { EcsOnAdd, EcsOnRemove, EcsOnSet,
+        EcsOnTableCreate, EcsOnTableDelete, EcsWildcard };
+    for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); i ++) {
+        const ecs_event_record_t *er =
+            flecs_event_record_get(&world->observable, events[i]);
+        if ((er->any && er->any->observer_count) ||
+            (er->wildcard && er->wildcard->observer_count))
+        {
+            return true;
+        }
+        for (int32_t j = 0; j < type->count; j ++) {
+            const ecs_event_id_record_t *id =
+                flecs_event_id_record_get(er, type->array[j]);
+            if (id && id->observer_count) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool flecs_dense_add_versions_fit(
+    const ecs_world_t *world,
+    const ecs_table_t *src,
+    const ecs_table_t *dst)
+{
+    bool shared = !((src->id ^ dst->id) & ECS_TABLE_VERSION_ARRAY_BITMASK);
+    uint32_t src_limit = UINT32_MAX - (shared ? 2u : 1u);
+    return src->version < UINT32_MAX && dst->version < UINT32_MAX &&
+        (!src->dirty_state || src->dirty_state[0] < INT32_MAX) &&
+        (!dst->dirty_state || dst->dirty_state[0] < INT32_MAX) &&
+        flecs_get_table_version_fast(world, src->id) <= src_limit &&
+        flecs_get_table_version_fast(world, dst->id) < UINT32_MAX;
+}
+
+flecs_dense_reserve_result_t flecs_try_dense_add(
+    ecs_world_t *world,
+    ecs_entity_t entity,
+    ecs_entity_t component,
+    size_t size,
+    const void *value)
+{
+    if (!world || !entity || (entity & ECS_ID_FLAGS_MASK) ||
+        (uint32_t)component <= EcsLastInternalComponentId ||
+        (component & ECS_ID_FLAGS_MASK) || ecs_id_is_wildcard(component) ||
+        (size != 0) != (value != NULL))
+    {
+        return EcsDenseReserveInvalid;
+    }
+    if (!flecs_poly_is(world, ecs_world_t)) {
+        return flecs_poly_is(world, ecs_stage_t)
+            ? EcsDenseReserveUnsupported : EcsDenseReserveInvalid;
+    }
+    if (!flecs_dense_world_idle(world) || !flecs_dense_heap_enabled() ||
+        ecs_vec_count(&world->store.marked_ids))
+    {
+        return EcsDenseReserveUnsupported;
+    }
+
+    ecs_record_t *record = flecs_entities_try(world, entity);
+    const ecs_record_t *registration = flecs_entities_try(world, component);
+    if (!record || !registration || !registration->table) {
+        return EcsDenseReserveInvalid;
+    }
+#ifdef FLECS_CONSTRAINT_TRAITS
+    /* A cached destination can predate a restriction on standalone use. */
+    if (ecs_has_id(world, component, EcsRelationship) ||
+        ecs_has_id(world, component, EcsTarget))
+    {
+        return EcsDenseReserveUnsupported;
+    }
+#endif
+    ecs_table_t *src = record->table;
+    if (!src || !src->id || ECS_RECORD_TO_ROW_FLAGS(record->row)) {
+        return EcsDenseReserveUnsupported;
+    }
+
+    const ecs_table_t *registry = registration->table;
+    int32_t meta = registry->component_map[ecs_id(EcsComponent)] - 1;
+    int32_t meta_row = ECS_RECORD_TO_ROW(registration->row);
+    if (meta < 0 || meta >= registry->column_count ||
+        meta_row >= registry->data.count)
+    {
+        return EcsDenseReserveInvalid;
+    }
+    const EcsComponent *decl = ecs_table_get_column(registry, meta, meta_row);
+    if (decl->size < 0 || (size_t)decl->size != size) {
+        return EcsDenseReserveInvalid;
+    }
+
+    ecs_size_t stride;
+    flecs_dense_reserve_result_t result =
+        flecs_dense_add_table(world, src, &stride);
+    if (result != EcsDenseReserveOk) {
+        return result;
+    }
+    int32_t capacity;
+    result = flecs_dense_reserve_capacity(
+        src->data.count, 0, src->data.size, stride, &capacity);
+    if (result != EcsDenseReserveOk) {
+        return result;
+    }
+
+    int32_t src_row = ECS_RECORD_TO_ROW(record->row);
+    int32_t src_last = src->data.count - 1;
+    if (src_row > src_last || src->data.entities[src_row] != entity) {
+        return EcsDenseReserveInvalid;
+    }
+    ecs_entity_t last_entity = src->data.entities[src_last];
+    ecs_record_t *last = src_row == src_last
+        ? record : flecs_entities_try(world, last_entity);
+    if (!last || last->table != src || ECS_RECORD_TO_ROW(last->row) != src_last) {
+        return EcsDenseReserveInvalid;
+    }
+    if (ECS_RECORD_TO_ROW_FLAGS(last->row)) {
+        return EcsDenseReserveUnsupported;
+    }
+
+    int32_t src_ids = src->type.count;
+    int32_t insert = 0;
+    while (insert < src_ids && src->type.array[insert] < component) {
+        insert ++;
+    }
+    if (insert < src_ids && src->type.array[insert] == component) {
+        return EcsDenseReserveInvalid;
+    }
+    if (src_ids == FlecsDenseMaxIds) {
+        return EcsDenseReserveUnsupported;
+    }
+    ecs_id_t ids[FlecsDenseMaxIds];
+    ecs_os_memcpy_n(ids, src->type.array, ecs_id_t, insert);
+    ids[insert] = component;
+    ecs_os_memcpy_n(&ids[insert + 1], &src->type.array[insert],
+        ecs_id_t, src_ids - insert);
+    ecs_type_t key = { .array = ids, .count = src_ids + 1 };
+    ecs_table_t *const *found =
+        flecs_hashmap_get(&world->store.table_map, &key, ecs_table_t*);
+    if (!found) {
+        return EcsDenseReserveUnsupported;
+    }
+    ecs_table_t *dst = *found;
+    result = flecs_dense_add_table(world, dst, &stride);
+    if (result != EcsDenseReserveOk) {
+        return result;
+    }
+    /* Common IDs must have one shared type record and therefore stride. */
+    for (int32_t i = 0; i < src_ids; i ++) {
+        if (src->_->records[i].hdr.cr !=
+            dst->_->records[i + (i >= insert)].hdr.cr)
+        {
+            return EcsDenseReserveInvalid;
+        }
+    }
+    if (flecs_dense_add_observed(world, &key)) {
+        return EcsDenseReserveUnsupported;
+    }
+
+    int32_t added = dst->_->records[insert].column;
+    if (added >= 0) {
+        const ecs_type_info_t *ti = dst->data.columns[added].ti;
+        if (ti->size != decl->size || ti->alignment != decl->alignment) {
+            return EcsDenseReserveInvalid;
+        }
+    } else if (size || decl->alignment) {
+        return EcsDenseReserveInvalid;
+    }
+
+    int32_t dst_row = dst->data.count;
+    result = flecs_dense_reserve_capacity(
+        dst_row, 1, dst->data.size, stride, &capacity);
+    if (result != EcsDenseReserveOk) {
+        return result;
+    }
+    if (!flecs_dense_add_versions_fit(world, src, dst)) {
+        return EcsDenseReserveRange;
+    }
+
+    /* Match ecs_set_id: only the flecs_copy_id route marks payload dirty.
+     * The validated dense column is the slot flecs_table_mark_dirty uses. */
+    int32_t payload_dirty = 0;
+    if (added >= 0 && dst->dirty_state &&
+        (component >= FLECS_HI_COMPONENT_ID || world->non_trivial_set[component]))
+    {
+        payload_dirty = added + 1;
+        if (dst->dirty_state[payload_dirty] == INT32_MAX) {
+            return EcsDenseReserveRange;
+        }
+    }
+
+    bool grow = capacity != dst->data.size;
+    flecs_dense_buffers_t buffers;
+    if (grow) {
+        result = flecs_dense_prepare(dst, capacity, &buffers);
+        if (result != EcsDenseReserveOk) {
+            return result;
+        }
+        flecs_dense_copy_live(dst, &buffers, NULL);
+    }
+
+    /* No fallible work remains. Write the invisible tail before changing
+     * pointers or membership. Consume value first: it may alias old storage. */
+    if (added >= 0) {
+        void *base = grow
+            ? buffers.columns[added] : dst->data.columns[added].data;
+        ecs_os_memmove(ECS_ELEM(base, decl->size, dst_row), value, size);
+    }
+    ecs_entity_t *entities = grow ? buffers.entities : dst->data.entities;
+    entities[dst_row] = entity;
+    for (int32_t i = 0, common = 0; i < dst->column_count; i ++) {
+        if (i == added) {
+            continue;
+        }
+        const ecs_column_t *column = &dst->data.columns[i];
+        void *base = grow ? buffers.columns[i] : column->data;
+        ecs_size_t elem_size = column->ti->size;
+        const ecs_column_t *old = &src->data.columns[common ++];
+        flecs_table_copy_elem(ECS_ELEM(base, elem_size, dst_row),
+            ECS_ELEM(old->data, elem_size, src_row), elem_size);
+    }
+
+    if (grow) {
+        flecs_dense_install(dst, capacity, &buffers);
+    }
+    if (src_row != src_last) {
+        flecs_table_fast_delete(src, src_row);
+        src->data.entities[src_row] = last_entity;
+        last->row = ECS_ROW_TO_RECORD(src_row, ECS_RECORD_TO_ROW_FLAGS(last->row));
+    }
+    record->table = dst;
+    record->row = ECS_ROW_TO_RECORD(dst_row, ECS_RECORD_TO_ROW_FLAGS(record->row));
+    src->data.count = src_last;
+    if (!src_last) {
+        src->flags = (src->flags & ~EcsTableNotEmpty) | EcsTableEmpty;
+    }
+    dst->data.count = dst_row + 1;
+    if (!dst_row) {
+        dst->flags = (dst->flags & ~EcsTableEmpty) | EcsTableNotEmpty;
+    }
+    flecs_table_mark_table_dirty(world, src, 0);
+    flecs_table_mark_table_dirty(world, dst, 0);
+    if (payload_dirty) {
+        flecs_table_mark_table_dirty(world, dst, payload_dirty);
+    }
+    if (grow) {
+        flecs_dense_retire(&buffers, dst->column_count);
+    }
+    return EcsDenseReserveOk;
+}
 /* Delete entity from table */
 void flecs_table_delete(
     ecs_world_t *world,
