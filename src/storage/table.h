@@ -134,6 +134,48 @@ void flecs_table_reset(
     ecs_world_t *world,
     ecs_table_t *table);
 
+typedef enum flecs_dense_reserve_result_t {
+    EcsDenseReserveOk,
+    EcsDenseReserveInvalid,
+    EcsDenseReserveUnsupported,
+    EcsDenseReserveRange,
+    EcsDenseReserveNoMemory,
+    EcsDenseReserveBadHeap
+} flecs_dense_reserve_result_t;
+
+/* Derive a capacity before any signed product or narrowing. */
+flecs_dense_reserve_result_t flecs_dense_reserve_capacity(
+    int64_t count,
+    int64_t additional,
+    int32_t current,
+    ecs_size_t largest_stride,
+    int32_t *capacity_out);
+
+/* Checked growth for dense tables of at most eight ordinary IDs. This
+ * does not change the allocation policy for unchecked operations.
+ * The caller holds exclusive access without a live borrow, and
+ * passes a live table. The installed family guarantees ordinary alignment
+ * up to 16 and a common free. Only the specified infallible transfer hook may
+ * move live values.
+ * It and the heap callbacks must not reenter the world. */
+flecs_dense_reserve_result_t flecs_dense_try_reserve(
+    ecs_world_t *world,
+    ecs_table_t *table,
+    int64_t min_capacity,
+    ecs_move_t allowed_transfer);
+
+/* Add one registered plain component to a live entity, into an
+ * existing table. The caller holds exclusive access without row borrows,
+ * uses the reserve heap family, and supplies stable readable bytes (or a
+ * null pointer and zero size for a registered tag). Heap callbacks must not
+ * reenter the world. */
+flecs_dense_reserve_result_t flecs_try_dense_add(
+    ecs_world_t *world,
+    ecs_entity_t entity,
+    ecs_entity_t component,
+    size_t size,
+    const void *value);
+
 /* Add a new entry to the table for the specified entity */
 void flecs_table_append(
     ecs_world_t *world,

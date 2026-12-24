@@ -98,6 +98,21 @@ typedef
 void* (*ecs_os_api_calloc_t)(
     ecs_size_t size);
 
+/** Allocate a positive byte count at the requested power-of-two alignment.
+ * Return NULL on refusal. Both heap families share the installed free_. */
+typedef
+void* (*ecs_os_api_aligned_malloc_t)(
+    ecs_size_t size,
+    ecs_size_t alignment);
+
+/** Resize raw aligned storage. NULL ptr allocates. A failed resize retains
+ * the original allocation; do not pass zero size to release storage. */
+typedef
+void* (*ecs_os_api_aligned_realloc_t)(
+    void *ptr,
+    ecs_size_t size,
+    ecs_size_t alignment);
+
 /** OS API strdup function type. */
 typedef
 char* (*ecs_os_api_strdup_t)(
@@ -433,6 +448,10 @@ typedef struct ecs_os_api_t {
 
     void *log_out_;                                /**< File used for logging output (type is FILE*)
                                                     * (hint: log_ decides where to write). */
+
+    /* Optional pair. The caller must install a compatible ordinary family. */
+    ecs_os_api_aligned_malloc_t aligned_malloc_;
+    ecs_os_api_aligned_realloc_t aligned_realloc_;
 } ecs_os_api_t;
 
 /** Static OS API variable with configured callbacks. */
