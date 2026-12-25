@@ -151,8 +151,7 @@ flecs_dense_reserve_result_t flecs_dense_reserve_capacity(
     ecs_size_t largest_stride,
     int32_t *capacity_out);
 
-/* Checked growth for dense tables of at most eight ordinary IDs. This
- * does not change the allocation policy for unchecked operations.
+/* Checked growth for dense tables of ordinary IDs.
  * The caller holds exclusive access without a live borrow, and
  * passes a live table. The installed family guarantees ordinary alignment
  * up to 16 and a common free. Only the specified infallible transfer hook may
@@ -164,8 +163,9 @@ flecs_dense_reserve_result_t flecs_dense_try_reserve(
     int64_t min_capacity,
     ecs_move_t allowed_transfer);
 
-/* Add one registered plain component to a live entity, into an
- * existing table. The caller holds exclusive access without row borrows,
+/* Add one registered plain component to a live entity. With OS allocation
+ * enabled this also creates a missing dense table atomically.
+ * The caller holds exclusive access without row borrows,
  * uses the reserve heap family, and supplies stable readable bytes (or a
  * null pointer and zero size for a registered tag). Heap callbacks must not
  * reenter the world. */
@@ -175,6 +175,19 @@ flecs_dense_reserve_result_t flecs_try_dense_add(
     ecs_entity_t component,
     size_t size,
     const void *value);
+
+/* Like checked plain add. The predicate accepts only registered infallible
+ * owner hooks. A plain input can alias old storage. A prepared owner cannot;
+ * it remains a live moved-from object after success. */
+typedef bool (*flecs_dense_owner_check_t)(const ecs_type_info_t *);
+flecs_dense_reserve_result_t flecs_try_dense_add_owned(
+    ecs_world_t *world,
+    ecs_entity_t entity,
+    ecs_entity_t component,
+    size_t size,
+    const void *value,
+    void *prepared,
+    flecs_dense_owner_check_t allows_owner);
 
 /* Add a new entry to the table for the specified entity */
 void flecs_table_append(

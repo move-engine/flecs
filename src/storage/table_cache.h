@@ -23,6 +23,14 @@ void ecs_table_cache_init(
 void ecs_table_cache_fini(
     ecs_table_cache_t *cache);
 
+#define FLECS_TABLE_CACHE_INDEX_THRESHOLD (4)
+
+void flecs_table_cache_append(
+    ecs_table_cache_t *cache,
+    const ecs_table_t *table,
+    ecs_table_cache_hdr_t *result,
+    bool index_prepared);
+
 void ecs_table_cache_insert(
     ecs_table_cache_t *cache,
     const ecs_table_t *table,

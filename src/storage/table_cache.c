@@ -17,7 +17,6 @@
 
 #include "../private_api.h"
 
-#define FLECS_TABLE_CACHE_INDEX_THRESHOLD (4)
 
 static void flecs_table_cache_move(
     ecs_table_cache_t *cache,
@@ -120,6 +119,15 @@ void ecs_table_cache_insert(
         ecs_map_count(&cache->index) == ecs_vec_count(&cache->records),
         ECS_INTERNAL_ERROR, NULL);
 
+    flecs_table_cache_append(cache, table, result, false);
+}
+
+void flecs_table_cache_append(
+    ecs_table_cache_t *cache,
+    const ecs_table_t *table,
+    ecs_table_cache_hdr_t *result,
+    bool index_prepared)
+{
     result->cr = (ecs_component_record_t*)cache;
     result->table = ECS_CONST_CAST(ecs_table_t*, table);
 
@@ -132,9 +140,9 @@ void ecs_table_cache_insert(
     slot->index = ((ecs_table_record_t*)result)->index;
     slot->count = ((ecs_table_record_t*)result)->count;
 
-    if (ecs_map_is_init(&cache->index)) {
+    if (!index_prepared && ecs_map_is_init(&cache->index)) {
         ecs_map_insert(&cache->index, table->id, flecs_ito(uint64_t, index));
-    } else if ((index + 1) > FLECS_TABLE_CACHE_INDEX_THRESHOLD) {
+    } else if (!index_prepared && (index + 1) > FLECS_TABLE_CACHE_INDEX_THRESHOLD) {
         ecs_map_init(&cache->index, cache->index.allocator);
         ecs_table_cache_elem_t *records = ecs_vec_first_t(
             &cache->records, ecs_table_cache_elem_t);
