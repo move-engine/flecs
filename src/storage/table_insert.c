@@ -12,18 +12,22 @@ bool flecs_dense_abi_matches(const size_t *layout, size_t count)
 }
 
 #ifdef FLECS_USE_OS_ALLOC
-static flecs_dense_reserve_result_t flecs_prepare_append(
+static flecs_dense_reserve_result_t flecs_prepare_index(
     const ecs_vec_t *vec,
+    int32_t index,
     ecs_size_t stride,
     flecs_vec_growth_t *growth)
 {
-    if (vec->count < vec->size) {
-        return EcsDenseReserveOk;
-    }
-    if (vec->size > INT32_MAX / stride / 2) {
+    int32_t limit = INT32_MAX / stride;
+    if (index < 0 || index >= limit) {
         return EcsDenseReserveRange;
     }
-    growth->size = vec->size ? vec->size * 2 : 2;
+    if (index < vec->size) {
+        return EcsDenseReserveOk;
+    }
+    int32_t capacity = vec->size ? vec->size : 1;
+    growth->size = capacity > limit / 2 ? limit :
+        ECS_MAX(capacity * 2, index + 1);
     growth->array = ecs_os_malloc(growth->size * stride);
     if (!growth->array) {
         return EcsDenseReserveNoMemory;
@@ -57,19 +61,22 @@ static flecs_dense_reserve_result_t flecs_prepare_table_slot(
         return EcsDenseReserveRange;
     }
     insert->table.id = tables->max_id + 1;
-    flecs_dense_reserve_result_t result = flecs_prepare_append(
-        &tables->dense, ECS_SIZEOF(uint64_t), &insert->dense);
+    flecs_dense_reserve_result_t result = flecs_prepare_index(
+        &tables->dense, tables->dense.count, ECS_SIZEOF(uint64_t), &insert->dense);
     if (result != EcsDenseReserveOk) {
         return result;
     }
+    /* Shrink drops trailing pages and recycled ids but keeps max_id. The
+     * next table can skip multiple pages, even beyond twice the capacity. */
     int32_t index = FLECS_SPARSE_PAGE(insert->table.id);
-    if (index == tables->pages.count) {
-        result = flecs_prepare_append(&tables->pages,
-            ECS_SIZEOF(ecs_sparse_page_t), &insert->pages);
-        if (result != EcsDenseReserveOk) {
-            return result;
-        }
-    } else if (((ecs_sparse_page_t*)tables->pages.array)[index].sparse) {
+    result = flecs_prepare_index(&tables->pages, index,
+        ECS_SIZEOF(ecs_sparse_page_t), &insert->pages);
+    if (result != EcsDenseReserveOk) {
+        return result;
+    }
+    if (index < tables->pages.count &&
+        ((ecs_sparse_page_t*)tables->pages.array)[index].sparse)
+    {
         return EcsDenseReserveOk;
     }
     if (FLECS_SPARSE_PAGE_SIZE > INT32_MAX / ECS_SIZEOF(ecs_table_t)) {
@@ -122,12 +129,12 @@ static flecs_dense_reserve_result_t flecs_prepare_cache(
     uint64_t id,
     flecs_cache_insert_t *insert)
 {
-    flecs_dense_reserve_result_t result = flecs_prepare_append(
-        &cache->records, ECS_SIZEOF(ecs_table_cache_elem_t), &insert->records);
+    int32_t index = cache->records.count;
+    flecs_dense_reserve_result_t result = flecs_prepare_index(
+        &cache->records, index, ECS_SIZEOF(ecs_table_cache_elem_t), &insert->records);
     if (result != EcsDenseReserveOk) {
         return result;
     }
-    int32_t index = cache->records.count;
     bool indexed = ecs_map_is_init(&cache->index);
     if (!indexed && index < FLECS_TABLE_CACHE_INDEX_THRESHOLD) {
         return EcsDenseReserveOk;
@@ -316,8 +323,13 @@ ecs_table_t* flecs_table_publish_insert(
     if (insert->page.sparse) {
         flecs_publish_growth(&tables->pages, &insert->pages);
         int32_t index = FLECS_SPARSE_PAGE(insert->table.id);
-        ((ecs_sparse_page_t*)tables->pages.array)[index] = insert->page;
-        tables->pages.count += index == tables->pages.count;
+        ecs_sparse_page_t *pages = tables->pages.array;
+        int32_t count = tables->pages.count;
+        if (index > count) {
+            ecs_os_memset_n(&pages[count], 0, ecs_sparse_page_t, index - count);
+        }
+        pages[index] = insert->page;
+        tables->pages.count = ECS_MAX(count, index + 1);
     }
     ecs_table_t *table = flecs_sparse_add_t(tables, ecs_table_t);
     *table = insert->table;
