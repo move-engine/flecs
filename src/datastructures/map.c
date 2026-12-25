@@ -6,6 +6,7 @@
  */
 
 #include "../private_api.h"
+#include "../storage/table_insert.h"
 
 /* The ratio used to determine whether the map should rehash. If
  * (element_count * ECS_LOAD_FACTOR) > bucket_count, bucket count is increased. */
@@ -128,27 +129,22 @@ static ecs_map_val_t* flecs_map_bucket_get(
     return NULL;
 }
 
-/* Grow number of buckets */
-static void flecs_map_rehash(
+static void flecs_map_install_buckets(
     ecs_map_t *map,
-    int32_t count)
+    int32_t count,
+    ecs_bucket_t *replacement)
 {
-    count = flecs_next_pow_of_2(count);
-    if (count < 2) {
-        count = 2;
-    }
-    
     int32_t old_count = map->bucket_count;
-    ecs_bucket_t *buckets = map->buckets, *b, *end = ECS_BUCKET_END(buckets, old_count);
+    ecs_bucket_t *buckets = map->buckets;
 
-    map->buckets = ECS_MAP_CALLOC_N(map->allocator, ecs_bucket_t, count);
+    map->buckets = replacement;
     map->bucket_count = count;
     map->bucket_shift = flecs_map_get_bucket_shift(count) & 0x3fu;
 
     /* Remap old bucket entries to new buckets */
-    for (b = buckets; b < end; b++) {
+    for (int32_t i = 0; i < old_count; i ++) {
         ecs_bucket_entry_t* entry;
-        for (entry = b->first; entry;) {
+        for (entry = buckets[i].first; entry;) {
             ecs_bucket_entry_t* next = entry->next;
             int32_t bucket_index = flecs_map_get_bucket_index(
                 (uint16_t)map->bucket_shift, entry->key);
@@ -161,6 +157,85 @@ static void flecs_map_rehash(
 
     ECS_MAP_FREE_N(map->allocator, ecs_bucket_t, old_count, buckets);
 }
+
+static void flecs_map_rehash(
+    ecs_map_t *map,
+    int32_t count)
+{
+    count = flecs_next_pow_of_2(count);
+    if (count < 2) {
+        count = 2;
+    }
+    ecs_bucket_t *buckets = ECS_MAP_CALLOC_N(map->allocator, ecs_bucket_t, count);
+    flecs_map_install_buckets(map, count, buckets);
+}
+
+#ifdef FLECS_USE_OS_ALLOC
+flecs_dense_reserve_result_t flecs_map_prepare_insert(
+    const ecs_map_t *map,
+    flecs_map_insert_t *insert,
+    int32_t count)
+{
+    /* ecs_map_t::count is a 26-bit field. */
+    if (count > ((1 << 26) - 1) - (int32_t)map->count) {
+        return EcsDenseReserveRange;
+    }
+    int32_t size = flecs_map_get_bucket_count((int32_t)map->count + count);
+    if (size < 2) {
+        size = 2;
+    }
+    if (size > map->bucket_count) {
+        if (size > INT32_MAX / ECS_SIZEOF(ecs_bucket_t)) {
+            return EcsDenseReserveRange;
+        }
+        insert->buckets = ecs_os_calloc_n(ecs_bucket_t, size);
+        if (!insert->buckets) {
+            return EcsDenseReserveNoMemory;
+        }
+        insert->bucket_count = size;
+    }
+    for (int32_t i = 0; i < count; i ++) {
+        ecs_bucket_entry_t *entry = ecs_os_malloc_t(ecs_bucket_entry_t);
+        if (!entry) {
+            return EcsDenseReserveNoMemory;
+        }
+        entry->next = insert->entries;
+        insert->entries = entry;
+    }
+    return EcsDenseReserveOk;
+}
+
+void flecs_map_publish_insert(
+    ecs_map_t *map,
+    flecs_map_insert_t *insert)
+{
+    if (insert->buckets) {
+        flecs_map_install_buckets(map, insert->bucket_count, insert->buckets);
+    }
+    for (ecs_bucket_entry_t *entry = insert->entries; entry; ) {
+        ecs_bucket_entry_t *next = entry->next;
+        ecs_bucket_t *bucket = flecs_map_get_bucket(map, entry->key);
+        entry->next = bucket->first;
+        bucket->first = entry;
+        map->count ++;
+#ifdef FLECS_DEBUG
+        map->change_count ++;
+#endif
+        entry = next;
+    }
+}
+
+void flecs_map_discard_insert(
+    flecs_map_insert_t *insert)
+{
+    ecs_os_free(insert->buckets);
+    while (insert->entries) {
+        ecs_bucket_entry_t *entry = insert->entries;
+        insert->entries = entry->next;
+        ecs_os_free(entry);
+    }
+}
+#endif
 
 void ecs_map_init(
     ecs_map_t *result,
