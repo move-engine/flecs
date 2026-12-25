@@ -189,6 +189,25 @@ flecs_dense_reserve_result_t flecs_try_dense_add_owned(
     void *prepared,
     flecs_dense_owner_check_t allows_owner);
 
+#ifdef FLECS_USE_OS_ALLOC
+/* Create one entity from sorted registered data components. Prepared owners
+ * must be independent live objects as for checked add. Plain inputs may alias
+ * live rows. The caller owns the inputs and holds exclusive world access. */
+flecs_dense_reserve_result_t flecs_try_dense_create(
+    ecs_world_t *world,
+    int32_t count,
+    const ecs_entity_t *ids,
+    void *const *values,
+    flecs_dense_owner_check_t allows_owner,
+    ecs_entity_t *out);
+
+/* The exclusive caller has already destroyed every owner in this ordinary
+ * dense row. No ranges, observers, relationships or other special ids. */
+void flecs_dense_erase_empty(
+    ecs_world_t *world,
+    ecs_entity_t entity);
+#endif
+
 /* Add a new entry to the table for the specified entity */
 void flecs_table_append(
     ecs_world_t *world,

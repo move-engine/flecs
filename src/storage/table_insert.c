@@ -49,6 +49,60 @@ static void flecs_publish_growth(
     }
 }
 
+flecs_dense_reserve_result_t flecs_prepare_entity(
+    const ecs_entity_index_t *index,
+    flecs_entity_insert_t *insert)
+{
+#ifdef FLECS_ENTITY_RANGES
+    if (index->active_range) {
+        return EcsDenseReserveUnsupported;
+    }
+#endif
+    if (index->alive_count < index->dense.count) {
+        return EcsDenseReserveOk;
+    }
+    if (index->max_id == UINT32_MAX) {
+        return EcsDenseReserveRange;
+    }
+    flecs_dense_reserve_result_t result = flecs_prepare_index(
+        &index->dense, index->dense.count, ECS_SIZEOF(uint64_t), &insert->dense);
+    if (result != EcsDenseReserveOk) {
+        return result;
+    }
+    int32_t p = (int32_t)((index->max_id + 1) >> FLECS_ENTITY_PAGE_BITS);
+    if (p < index->pages.count &&
+        ((ecs_entity_index_page_t**)index->pages.array)[p])
+    {
+        return EcsDenseReserveOk;
+    }
+    result = flecs_prepare_index(&index->pages, p,
+        ECS_SIZEOF(ecs_entity_index_page_t*), &insert->pages);
+    if (result != EcsDenseReserveOk) {
+        return result;
+    }
+    insert->page = ecs_os_calloc_t(ecs_entity_index_page_t);
+    return insert->page ? EcsDenseReserveOk : EcsDenseReserveNoMemory;
+}
+
+ecs_entity_t flecs_publish_entity(
+    ecs_entity_index_t *index,
+    flecs_entity_insert_t *insert)
+{
+    flecs_publish_growth(&index->dense, &insert->dense);
+    if (insert->page) {
+        flecs_publish_growth(&index->pages, &insert->pages);
+        int32_t p = (int32_t)((index->max_id + 1) >> FLECS_ENTITY_PAGE_BITS);
+        ecs_entity_index_page_t **pages = index->pages.array;
+        int32_t count = index->pages.count;
+        if (p > count) {
+            ecs_os_memset_n(&pages[count], 0, ecs_entity_index_page_t*, p - count);
+        }
+        pages[p] = insert->page;
+        index->pages.count = ECS_MAX(count, p + 1);
+    }
+    return flecs_entity_index_new_id(index);
+}
+
 static flecs_dense_reserve_result_t flecs_prepare_table_slot(
     const ecs_sparse_t *tables,
     flecs_table_insert_t *insert)
@@ -90,38 +144,58 @@ static flecs_dense_reserve_result_t flecs_prepare_table_slot(
     return insert->page.data ? EcsDenseReserveOk : EcsDenseReserveNoMemory;
 }
 
-static flecs_dense_reserve_result_t flecs_prepare_component(
+static flecs_dense_reserve_result_t flecs_prepare_components(
     ecs_world_t *world,
     flecs_table_insert_t *insert,
-    ecs_entity_t id)
+    const ecs_table_t *src,
+    int32_t added)
 {
-    ecs_component_record_t *cr = insert->component =
-        ecs_os_calloc_t(ecs_component_record_t);
-    if (!cr) {
-        return EcsDenseReserveNoMemory;
+    const ecs_type_t *key = &insert->table.type;
+    int32_t components = 0, tags = 0, high = 0;
+    for (int32_t i = 0; i < key->count; i ++) {
+        ecs_id_t id = key->array[i];
+        ecs_component_record_t *cr = src && i != added
+            ? src->_->records[i - (i > added)].hdr.cr
+            : flecs_components_get(world, id);
+        if (!cr) {
+            cr = insert->caches[i].component = ecs_os_calloc_t(ecs_component_record_t);
+            if (!cr) {
+                return EcsDenseReserveNoMemory;
+            }
+            cr->id = id;
+            cr->type_info = flecs_determine_type_info_for_component(world, id);
+            cr->flags = flecs_component_get_flags(world, id);
+            cr->refcount = 1;
+            ecs_table_cache_init(world, &cr->cache);
+            components += cr->type_info != NULL;
+            tags += cr->type_info == NULL;
+            high += ecs_strip_generation(id) >= FLECS_HI_ID_RECORD_ID;
+        }
+        insert->table._->records[i].hdr.cr = cr;
     }
-    cr->id = id;
-    cr->type_info = flecs_determine_type_info_for_component(world, id);
-    cr->flags = flecs_component_get_flags(world, id);
-    cr->refcount = 1;
-    ecs_table_cache_init(world, &cr->cache);
-    if (world->info.id_create_total == INT64_MAX ||
-        (cr->type_info ? world->info.component_id_count :
-            world->info.tag_id_count) == INT32_MAX)
+    if (world->info.id_create_total > INT64_MAX - (components + tags) ||
+        world->info.component_id_count > INT32_MAX - components ||
+        world->info.tag_id_count > INT32_MAX - tags)
     {
         return EcsDenseReserveRange;
     }
-    ecs_id_t key = ecs_strip_generation(id);
-    if (key < FLECS_HI_ID_RECORD_ID) {
-        return EcsDenseReserveOk;
+    if (high) {
+        flecs_dense_reserve_result_t result = flecs_map_prepare_insert(
+            &world->id_index_hi, &insert->high_id, high);
+        if (result != EcsDenseReserveOk) {
+            return result;
+        }
+        ecs_bucket_entry_t *entry = insert->high_id.entries;
+        for (int32_t i = 0; i < key->count; i ++) {
+            ecs_component_record_t *cr = insert->caches[i].component;
+            if (cr && ecs_strip_generation(cr->id) >= FLECS_HI_ID_RECORD_ID) {
+                entry->key = ecs_strip_generation(cr->id);
+                entry->value = (uintptr_t)cr;
+                entry = entry->next;
+            }
+        }
     }
-    flecs_dense_reserve_result_t result = flecs_map_prepare_insert(
-        &world->id_index_hi, &insert->high_id, 1);
-    if (result == EcsDenseReserveOk) {
-        insert->high_id.entries->key = key;
-        insert->high_id.entries->value = (uintptr_t)cr;
-    }
-    return result;
+    return EcsDenseReserveOk;
 }
 
 static flecs_dense_reserve_result_t flecs_prepare_cache(
@@ -175,15 +249,6 @@ flecs_dense_reserve_result_t flecs_table_prepare_insert(
     if (result != EcsDenseReserveOk) {
         return result;
     }
-    ecs_id_t id = key.array[added];
-    ecs_component_record_t *cr = flecs_components_get(world, id);
-    if (!cr) {
-        result = flecs_prepare_component(world, insert, id);
-        if (result != EcsDenseReserveOk) {
-            return result;
-        }
-        cr = insert->component;
-    }
     ecs_table_t *table = &insert->table;
     table->type = key;
     table->version = 1;
@@ -205,11 +270,17 @@ flecs_dense_reserve_result_t flecs_table_prepare_insert(
     if (!tr) {
         return EcsDenseReserveNoMemory;
     }
+    insert->caches = ecs_os_calloc_n(flecs_cache_insert_t, records);
+    if (!insert->caches) {
+        return EcsDenseReserveNoMemory;
+    }
+    result = flecs_prepare_components(world, insert, src, added);
+    if (result != EcsDenseReserveOk) {
+        return result;
+    }
     int32_t columns = 0;
     for (int32_t i = 0; i < n; i ++) {
-        ecs_component_record_t *current = i == added ? cr :
-            src->_->records[i - (i > added)].hdr.cr;
-        tr[i].hdr.cr = current;
+        ecs_component_record_t *current = tr[i].hdr.cr;
         tr[i].hdr.table = table;
         tr[i].index = (int16_t)i;
         tr[i].count = 1;
@@ -245,10 +316,6 @@ flecs_dense_reserve_result_t flecs_table_prepare_insert(
     }
     flecs_table_bind_columns(table);
     table->flags |= world->cr_any->flags & EcsIdEventMask;
-    insert->caches = ecs_os_calloc_n(flecs_cache_insert_t, records);
-    if (!insert->caches) {
-        return EcsDenseReserveNoMemory;
-    }
     for (int32_t i = 0; i < records; i ++) {
         ecs_component_record_t *current = tr[i].hdr.cr;
         table->flags |= current->flags & EcsIdEventMask;
@@ -294,6 +361,7 @@ void flecs_table_discard_insert(flecs_table_insert_t *insert)
         for (int32_t i = 0; i < table->_->record_count; i ++) {
             flecs_map_discard_insert(&insert->caches[i].index);
             ecs_os_free(insert->caches[i].records.array);
+            ecs_os_free(insert->caches[i].component);
         }
         ecs_os_free(insert->caches);
     }
@@ -307,7 +375,6 @@ void flecs_table_discard_insert(flecs_table_insert_t *insert)
         ecs_os_free(table->_);
     }
     flecs_map_discard_insert(&insert->high_id);
-    ecs_os_free(insert->component);
     ecs_os_free(insert->page.sparse);
     ecs_os_free(insert->page.data);
     ecs_os_free(insert->dense.array);
@@ -333,13 +400,15 @@ ecs_table_t* flecs_table_publish_insert(
     }
     ecs_table_t *table = flecs_sparse_add_t(tables, ecs_table_t);
     *table = insert->table;
-    ecs_component_record_t *cr = insert->component;
-    if (cr) {
+    flecs_map_publish_insert(&world->id_index_hi, &insert->high_id);
+    for (int32_t i = 0; i < table->type.count; i ++) {
+        ecs_component_record_t *cr = insert->caches[i].component;
+        if (!cr) {
+            continue;
+        }
         ecs_id_t key = ecs_strip_generation(cr->id);
         if (key < FLECS_HI_ID_RECORD_ID) {
             world->id_index_lo[key] = cr;
-        } else {
-            flecs_map_publish_insert(&world->id_index_hi, &insert->high_id);
         }
         flecs_add_flag(world, cr->id, EcsEntityIsId);
         world->info.id_create_total ++;

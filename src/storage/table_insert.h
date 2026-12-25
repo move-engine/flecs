@@ -46,13 +46,13 @@ typedef struct flecs_vec_growth_t {
 } flecs_vec_growth_t;
 
 typedef struct flecs_cache_insert_t {
+    ecs_component_record_t *component; /* Only if newly allocated */
     flecs_vec_growth_t records;
     flecs_map_insert_t index;
 } flecs_cache_insert_t;
 
 typedef struct flecs_table_insert_t {
     ecs_table_t table;
-    ecs_component_record_t *component;
     flecs_map_insert_t high_id;
     flecs_vec_growth_t dense, pages;
     ecs_sparse_page_t page;
@@ -75,5 +75,18 @@ ecs_table_t* flecs_table_publish_insert(
 
 void flecs_table_discard_insert(
     flecs_table_insert_t *insert);
+
+typedef struct flecs_entity_insert_t {
+    flecs_vec_growth_t dense, pages;
+    ecs_entity_index_page_t *page;
+} flecs_entity_insert_t;
+
+flecs_dense_reserve_result_t flecs_prepare_entity(
+    const ecs_entity_index_t *index,
+    flecs_entity_insert_t *insert);
+
+ecs_entity_t flecs_publish_entity(
+    ecs_entity_index_t *index,
+    flecs_entity_insert_t *insert);
 #endif
 #endif
